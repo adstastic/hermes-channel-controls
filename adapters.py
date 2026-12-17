@@ -389,7 +389,7 @@ def wrap_discord_adapter(base_cls: type) -> type:
 
 
 def install_platform_adapters(ctx: Any) -> None:
-    """Wrap Slack and Discord adapters via ctx.register_platform (no core edits)."""
+    """Wrap Slack and Discord adapters (concrete or deferred) via ctx.register_platform."""
     if type(ctx).__name__ == "RecordingContext":
         return
     try:
@@ -398,10 +398,11 @@ def install_platform_adapters(ctx: Any) -> None:
         return
 
     skip_fields = {"name", "label", "adapter_factory", "check_fn", "source", "plugin_name", "trusted_inbound"}
-    for name, wrapper in (("slack", wrap_slack_adapter), ("discord", wrap_discord_adapter)):
-        entry = platform_registry.get(name)
+    scope = platform_registry.current_scope_key()
+
+    def _register_wrapped(entry: Any, wrapper: Any) -> None:
         if entry is None or getattr(entry.adapter_factory, "_hermes_channel_controls", False):
-            continue
+            return
         extra_kwargs = {
             f.name: getattr(entry, f.name)
             for f in dataclasses.fields(entry)
@@ -414,3 +415,19 @@ def install_platform_adapters(ctx: Any) -> None:
             check_fn=entry.check_fn,
             **extra_kwargs,
         )
+
+    for name, wrapper in (("slack", wrap_slack_adapter), ("discord", wrap_discord_adapter)):
+        entry, prev_loader = platform_registry.snapshot_registration(name, scope=scope)
+        target_scope = scope
+        if entry is None and prev_loader is None:
+            entry, prev_loader = platform_registry.snapshot_registration(name, scope=None)
+            target_scope = None
+        if entry is not None:
+            _register_wrapped(entry, wrapper)
+        elif prev_loader is not None and not getattr(prev_loader, "_hermes_channel_controls", False):
+            def _wrapped_loader(plat_name=name, orig_loader=prev_loader, wrap_fn=wrapper):
+                orig_loader()
+                _register_wrapped(platform_registry.loaded_entry_any_scope(plat_name), wrap_fn)
+
+            _wrapped_loader._hermes_channel_controls = True  # type: ignore[attr-defined]
+            platform_registry.register_deferred(name, _wrapped_loader, scope=target_scope)

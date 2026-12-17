@@ -10,11 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
-def _load_plugin(plugin_dir: Path):
-    pkg = "hermes_channel_controls"
-    spec = importlib.util.spec_from_file_location(pkg, plugin_dir / "__init__.py", submodule_search_locations=[str(plugin_dir)])
+def _find_or_load_plugin(plugin_dir: Path, adapter_cls: type):
+    pkg = adapter_cls.__module__.rpartition(".")[0]
+    if pkg and pkg in sys.modules:
+        return sys.modules[pkg]
+    spec = importlib.util.spec_from_file_location("hermes_channel_controls", plugin_dir / "__init__.py", submodule_search_locations=[str(plugin_dir)])
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[pkg] = mod
+    sys.modules["hermes_channel_controls"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -28,8 +30,13 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
     from discord import Thread
 
     discover_plugins()
+    slack_entry = platform_registry.get("slack")
+    discord_entry = platform_registry.get("discord")
+    assert slack_entry is not None and discord_entry is not None
+    assert getattr(slack_entry.adapter_factory, "_hermes_channel_controls", False) is True
+    assert getattr(discord_entry.adapter_factory, "_hermes_channel_controls", False) is True
 
-    mod = _load_plugin(Path(plugin_dir))
+    mod = _find_or_load_plugin(Path(plugin_dir), slack_entry.adapter_factory)
     ov = mod.overrides
 
     tmp = Path(tempfile.mkdtemp(prefix="hcc_test_"))
@@ -39,25 +46,20 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
     ov._CACHED_KEY = ov._CACHED_DATA = None
 
     try:
-        # 1. Register plugin via mock ctx wrapping real SlackAdapter & DiscordAdapter
-        cmds, plats = {}, {}
+        cmds = {}
 
         class Ctx:
             def register_command(self, name, handler, **_kw):
                 cmds[name] = handler
 
             def register_platform(self, name, **kw):
-                plats[name] = kw["adapter_factory"]
+                pass
 
-        # Ensure platform_registry has slack & discord loaded
-        assert platform_registry.get("slack") is not None
-        assert platform_registry.get("discord") is not None
         mod.register(Ctx())
         assert set(cmds) == {"mention", "reply", "flat", "thread", "quiet", "shush", "codechannel"}
-        assert "slack" in plats and "discord" in plats
 
-        # 2. Slack subclass behavior
-        s_adapter = plats["slack"](PlatformConfig(enabled=True, extra={
+        # 2. Slack subclass behavior (using live registry-wrapped class)
+        s_adapter = slack_entry.adapter_factory(PlatformConfig(enabled=True, extra={
             "reply_in_thread": True, "require_mention": True, "approval_mention_users": "U12345678",
         }))
         s_adapter._bot_user_id = "U_BOT"
@@ -114,8 +116,8 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         assert s_adapter._approval_mention_prefix("C0REG1") == "<@U12345678> "
         assert s_adapter._approval_mention_prefix("D0DM1") == ""
 
-        # 3. Discord subclass behavior
-        d_adapter = plats["discord"](PlatformConfig(enabled=True, extra={"approval_mentions": True}))
+        # 3. Discord subclass behavior (using live registry-wrapped class!)
+        d_adapter = discord_entry.adapter_factory(PlatformConfig(enabled=True, extra={"approval_mentions": True}))
         d_adapter._allowed_user_ids = {"987654321098765432"}
         d_adapter._threads = {"999111222333": True}
 
@@ -157,7 +159,7 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
 
         # 5. Idempotence of install_platform_adapters
         mod.adapters.install_platform_adapters(Ctx())
-        assert not getattr(plats["slack"], "_already_wrapped_fail", False)
+        assert getattr(platform_registry.get("slack").adapter_factory, "_hermes_channel_controls", False) is True
 
         print("PLUGIN_TESTS_ALL_PASSED")
     finally:
