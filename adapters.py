@@ -24,21 +24,27 @@ _discord_clarify_mention: ContextVar[bool] = ContextVar("hcc_discord_clarify_men
 
 
 def _bind_ctx(fn, var: ContextVar, val_fn):
+    params = list(inspect.signature(fn).parameters)
+    first_name = params[1] if len(params) > 1 else ""
+
+    def _extract(args, kwargs):
+        return val_fn(args[0] if args else kwargs.get(first_name))
+
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)
-        async def _awrap(self, first, *a, **kw):
-            tok = var.set(val_fn(first))
+        async def _awrap(self, *a, **kw):
+            tok = var.set(_extract(a, kw))
             try:
-                return await fn(self, first, *a, **kw)
+                return await fn(self, *a, **kw)
             finally:
                 var.reset(tok)
         return _awrap
 
     @functools.wraps(fn)
-    def _swrap(self, first, *a, **kw):
-        tok = var.set(val_fn(first))
+    def _swrap(self, *a, **kw):
+        tok = var.set(_extract(a, kw))
         try:
-            return fn(self, first, *a, **kw)
+            return fn(self, *a, **kw)
         finally:
             var.reset(tok)
     return _swrap

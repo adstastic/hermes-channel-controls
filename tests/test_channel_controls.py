@@ -132,7 +132,19 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
                 team_id="T1", is_dm=False, force_process=False,
             ) is True
 
+            # Regression: keyword-only calls must bind ContextVars and never raise TypeError
+            send_res = await s_adapter.send(chat_id="C0TESTCC1", content="hello", metadata={"chat_id": "C0TESTCC1"})
+            assert send_res.error == "Not connected"
+
+            class _Dummy:
+                async def send_kw(self, chat_id: str, content: str) -> str:
+                    return f"{mod.adapters._slack_chat_id.get()}:{content}"
+
+            _Dummy.send_kw = mod.adapters._bind_ctx(_Dummy.send_kw, mod.adapters._slack_chat_id, lambda cid: str(cid or ""))
+            assert await _Dummy().send_kw(chat_id="C0KWONLY1", content="ok") == "C0KWONLY1:ok"
+
         asyncio.run(_check_slack_gate())
+        _ = s_adapter._native_task_card_key(chat_id="C0TESTCC1", reply_to="1700.1", metadata={})
         assert s_adapter._approval_mention_prefix("C0REG1") == "<@U12345678> "
         assert s_adapter._approval_mention_prefix("D0DM1") == ""
 
@@ -158,6 +170,7 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
             assert d_adapter._discord_require_mention() is True
             cmds["reply"]("off", source=src_d_ch)
             assert d_adapter._discord_message_admission(mock_d_msg) == (False, False)
+            assert d_adapter._discord_message_admission(message=mock_d_msg) == (False, False)
             cmds["reply"]("on", source=src_d_ch)
         finally:
             mod.adapters._discord_msg.reset(tok_d)
