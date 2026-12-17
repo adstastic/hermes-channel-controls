@@ -167,9 +167,10 @@ def wrap_slack_adapter(base_cls: type) -> type:
                 if prefix := _slack_approval_prefix.get():
                     text = prefix + text
                     if blocks and isinstance(blocks[0], dict) and isinstance(blocks[0].get("text"), dict):
-                        btxt = str(blocks[0]["text"].get("text") or "")
-                        cap = 3000 - len(prefix)
-                        blocks = [dict(blocks[0], text={**blocks[0]["text"], "text": prefix + (btxt if len(btxt) <= cap else btxt[: max(0, cap - 3)] + "...")}), *blocks[1:]]
+                        combined = prefix + str(blocks[0]["text"].get("text") or "")
+                        if len(combined) > 3000:
+                            combined = combined[:2997] + "..."
+                        blocks = [dict(blocks[0], text={**blocks[0]["text"], "text": combined}), *blocks[1:]]
                 return await super()._post_interactive_blocks(chat_id, text, blocks, metadata, **kw)
             finally:
                 _slack_chat_id.reset(tok)
@@ -248,17 +249,23 @@ def wrap_discord_adapter(base_cls: type) -> type:
 
         def _discord_require_mention(self) -> bool:
             _, ch_ov, _, th_ov, _ = _msg_ov_state(self, _discord_msg.get())
-            return True if (ch_ov.get("mention") == "on" or th_ov.get("mention") == "on") else super()._discord_require_mention()
+            if th_ov.get("mention") in ("on", "off"):
+                return th_ov["mention"] == "on"
+            if ch_ov.get("mention") in ("on", "off"):
+                return ch_ov["mention"] == "on"
+            return super()._discord_require_mention()
 
         def _discord_free_response_channels(self) -> set:
             base = set(super()._discord_free_response_channels())
             ov_cid, ch_ov, th_id, th_ov, keys = _msg_ov_state(self, _discord_msg.get())
             if not ov_cid:
                 return base
-            if th_ov.get("reply_mode") == "off" or ch_ov.get("reply_mode") == "off" or th_ov.get("mention") == "on" or ch_ov.get("mention") == "on":
+            if th_ov.get("reply_mode") == "off" or ch_ov.get("reply_mode") == "off":
                 return base - keys - {"*"}
             if th_ov.get("mention") == "off" and th_id:
                 return base | {th_id}
+            if th_ov.get("mention") == "on" or ch_ov.get("mention") == "on":
+                return base - keys - {"*"}
             return (base | {ov_cid}) if ch_ov.get("mention") == "off" else base
 
         def _get_no_thread_channels(self) -> set:

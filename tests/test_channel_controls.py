@@ -184,6 +184,17 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         assert d_adapter._in_bot_thread(th_msg) is True
         cmds["mention"]("on", source=src_d_th)
         assert d_adapter._in_bot_thread(th_msg) is False
+        # Thread mention=off overrides parent channel mention=on
+        cmds["mention"]("on", source=src_d_ch)
+        cmds["mention"]("off", source=src_d_th)
+        tok_th = mod.adapters._discord_msg.set(th_msg)
+        try:
+            assert d_adapter._in_bot_thread(th_msg) is True
+            assert d_adapter._discord_require_mention() is False
+            assert "999111222333" in d_adapter._discord_free_response_channels()
+        finally:
+            mod.adapters._discord_msg.reset(tok_th)
+        cmds["mention"]("reset", source=src_d_ch)
         cmds["mention"]("reset", source=src_d_th)
         assert d_adapter._in_bot_thread(th_msg) is True
         cmds["reply"]("off", source=src_d_th)
