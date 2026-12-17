@@ -66,7 +66,7 @@ def wrap_slack_adapter(base_cls: type) -> type:
 
         def _effective_reply_in_thread(self, chat_id: str = "") -> bool:
             cid = chat_id or _slack_chat_id.get() or ""
-            if cid and (mode := ov.get_channel("slack", cid).get("reply_mode")) in ("flat", "thread"):
+            if cid and (mode := ov.get_channel("slack", cid).get("reply_mode")) in ("channel", "thread"):
                 return mode == "thread"
             return not self._is_code_channel(cid) and bool(self.config.extra.get("reply_in_thread", True))
 
@@ -90,8 +90,8 @@ def wrap_slack_adapter(base_cls: type) -> type:
 
         def _slack_is_free_channel(self, channel_id: str) -> bool:
             mode = ov.get_channel("slack", channel_id).get("mention")
-            if mode in ("free", "mention"):
-                return mode == "free"
+            if mode in ("off", "on"):
+                return mode == "off"
             if channel_id in self._slack_require_mention_channels():
                 return False
             return True if self._is_code_channel(channel_id) else super()._slack_is_free_channel(channel_id)
@@ -100,20 +100,25 @@ def wrap_slack_adapter(base_cls: type) -> type:
             self, *, channel_id: str, routing_text: str, bot_uid: str, is_mentioned: bool,
             is_thread_reply: bool, event_thread_ts, user_id: str, team_id: str, is_dm: bool, force_process: bool,
         ) -> bool:
+            th_ov: dict[str, str] = {}
             if is_thread_reply and event_thread_ts:
                 ov.record_real_thread(channel_id, str(event_thread_ts))
-                if not force_process and (t_mode := ov.get_thread("slack", f"{channel_id}:{event_thread_ts}")):
+                th_ov = ov.get_thread("slack", f"{channel_id}:{event_thread_ts}")
+            if not force_process:
+                ch_off = ov.get_channel("slack", channel_id).get("reply_mode") == "off"
+                th_off = th_ov.get("reply_mode") == "off"
+                t_mention = th_ov.get("mention")
+                if ch_off or th_off or t_mention in ("on", "off"):
                     allowed = self._slack_allowed_channels()
                     if allowed and channel_id not in allowed:
                         return False
                     self_uids = {u for u in (bot_uid, self._bot_user_id) if u}
                     mentioned = bool(is_mentioned or self._slack_message_mentions_self(routing_text, self_uids))
-                    if t_mode == "mute":
+                    if ch_off or th_off:
                         return mentioned and ov.is_control_command(routing_text) is not None
-                    if t_mode == "mention":
+                    if t_mention == "on":
                         return mentioned
-                    if t_mode == "free":
-                        return not (self._slack_ignore_other_user_mentions() and not mentioned and self._slack_message_addressed_to_other_user(routing_text, self_uids))
+                    return not (self._slack_ignore_other_user_mentions() and not mentioned and self._slack_message_addressed_to_other_user(routing_text, self_uids))
             return await super()._channel_gate_allows(
                 channel_id=channel_id, routing_text=routing_text, bot_uid=bot_uid, is_mentioned=is_mentioned,
                 is_thread_reply=is_thread_reply, event_thread_ts=event_thread_ts, user_id=user_id,
@@ -208,49 +213,53 @@ def wrap_discord_adapter(base_cls: type) -> type:
     except ImportError:
         return base_cls
 
-    def _msg_ov_state(adapter, message) -> tuple[str, dict[str, str], Optional[str], Optional[str], set[str]]:
+    def _msg_ov_state(adapter, message) -> tuple[str, dict[str, str], Optional[str], dict[str, str], set[str]]:
         if message is None or isinstance(message.channel, discord_lib.DMChannel):
-            return "", {}, None, None, set()
+            return "", {}, None, {}, set()
         ch_id = str(getattr(message.channel, "id", "") or "")
         is_th = isinstance(message.channel, discord_lib.Thread)
         pid = adapter._get_parent_channel_id(message.channel) if is_th else None
         ov_cid = str(pid or ch_id)
-        return ov_cid, ov.get_channel("discord", ov_cid), (ch_id if is_th else None), (ov.get_thread("discord", ch_id) if is_th else None), adapter._discord_channel_keys(message, pid)
+        return ov_cid, ov.get_channel("discord", ov_cid), (ch_id if is_th else None), (ov.get_thread("discord", ch_id) if is_th else {}), adapter._discord_channel_keys(message, pid)
 
-    def _thread_mode(message: Any) -> Optional[str]:
-        return ov.get_thread("discord", str(message.channel.id)) if isinstance(message.channel, discord_lib.Thread) else None
+    def _thread_mention(message: Any) -> Optional[str]:
+        return ov.get_thread("discord", str(message.channel.id)).get("mention") if isinstance(message.channel, discord_lib.Thread) else None
+
+    def _is_reply_off(adapter, message: Any) -> bool:
+        ov_cid, ch_ov, _, th_ov, _ = _msg_ov_state(adapter, message)
+        return bool(ov_cid and (ch_ov.get("reply_mode") == "off" or th_ov.get("reply_mode") == "off"))
 
     class ControlledDiscordAdapter(base_cls):
         _hermes_channel_controls = True
 
         def _in_bot_thread(self, message: Any) -> bool:
-            if not isinstance(message.channel, discord_lib.Thread):
+            if not isinstance(message.channel, discord_lib.Thread) or _is_reply_off(self, message):
                 return False
-            t_mode = _thread_mode(message)
-            if t_mode in ("mention", "mute"):
+            t_mention = _thread_mention(message)
+            if t_mention == "on":
                 return False
-            return True if t_mode == "free" else super()._in_bot_thread(message)
+            return True if t_mention == "off" else super()._in_bot_thread(message)
 
         def _discord_require_mention(self) -> bool:
-            _, ch_ov, _, t_mode, _ = _msg_ov_state(self, _discord_msg.get())
-            return True if (ch_ov.get("mention") == "mention" or t_mode == "mention") else super()._discord_require_mention()
+            _, ch_ov, _, th_ov, _ = _msg_ov_state(self, _discord_msg.get())
+            return True if (ch_ov.get("mention") == "on" or th_ov.get("mention") == "on") else super()._discord_require_mention()
 
         def _discord_free_response_channels(self) -> set:
             base = set(super()._discord_free_response_channels())
-            ov_cid, ch_ov, th_id, t_mode, keys = _msg_ov_state(self, _discord_msg.get())
+            ov_cid, ch_ov, th_id, th_ov, keys = _msg_ov_state(self, _discord_msg.get())
             if not ov_cid:
                 return base
-            if t_mode == "free" and th_id:
-                return base | {th_id}
-            if t_mode in ("mention", "mute") or ch_ov.get("mention") == "mention":
+            if th_ov.get("reply_mode") == "off" or ch_ov.get("reply_mode") == "off" or th_ov.get("mention") == "on" or ch_ov.get("mention") == "on":
                 return base - keys - {"*"}
-            return (base | {ov_cid}) if ch_ov.get("mention") == "free" else base
+            if th_ov.get("mention") == "off" and th_id:
+                return base | {th_id}
+            return (base | {ov_cid}) if ch_ov.get("mention") == "off" else base
 
         def _get_no_thread_channels(self) -> set:
             base = set(super()._get_no_thread_channels())
             ov_cid, ch_ov, th_id, _, keys = _msg_ov_state(self, _discord_msg.get())
             if ov_cid and not th_id:
-                if ch_ov.get("reply_mode") == "flat":
+                if ch_ov.get("reply_mode") == "channel":
                     return base | {ov_cid}
                 if ch_ov.get("reply_mode") == "thread":
                     return base - keys
@@ -267,14 +276,13 @@ def wrap_discord_adapter(base_cls: type) -> type:
             return True if (key == "auto_thread" and self._force_thread_reply()) else super()._extra_or_env_flag(key, env_var, default, truthy=truthy)
 
         def _discord_message_admission(self, message: Any, *, claim: bool = True):
-            return (False, False) if _thread_mode(message) == "mute" else super()._discord_message_admission(message, claim=claim)
+            return (False, False) if _is_reply_off(self, message) else super()._discord_message_admission(message, claim=claim)
 
         async def _dispatch_recovered_message(self, message: Any) -> bool:
-            return False if _thread_mode(message) == "mute" else await super()._dispatch_recovered_message(message)
+            return False if _is_reply_off(self, message) else await super()._dispatch_recovered_message(message)
 
         async def _handle_message(self, message, role_authorized: bool = False, *, recovered: bool = False) -> bool:
-            t_mode = _thread_mode(message)
-            if t_mode == "mute" or (t_mode == "mention" and not self._self_is_explicitly_mentioned(message)):
+            if _is_reply_off(self, message) or (_thread_mention(message) == "on" and not self._self_is_explicitly_mentioned(message)):
                 return False
             return await super()._handle_message(message, role_authorized=role_authorized, recovered=recovered)
 

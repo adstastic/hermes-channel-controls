@@ -61,9 +61,9 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
                 pass
 
         mod.register(Ctx())
-        assert set(cmds) == {"mention", "reply", "flat", "thread", "quiet", "shush", "codechannel"}
+        assert set(cmds) == {"reply", "mention"}
 
-        # 2. Slack subclass behavior (using class wrapped by plugin_dir)
+        # 1. Slack Code Channel defaults + !reply / !mention controls
         s_adapter = slack_cls(PlatformConfig(enabled=True, extra={
             "reply_in_thread": True, "require_mention": True, "approval_mention_users": "U12345678",
         }))
@@ -83,14 +83,30 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         finally:
             mod.adapters._slack_chat_id.reset(tok)
 
-        # Channel & thread commands + quiet/mute gate
         src_s_ch = SimpleNamespace(platform=Platform.SLACK, chat_id="C0REG1", thread_id="1800.1")
-        assert "flat" in cmds["flat"]("", source=src_s_ch).lower()
+        assert "`channel`" in cmds["reply"]("channel", source=src_s_ch)
         assert s_adapter._effective_reply_in_thread("C0REG1") is False
+        assert "`thread`" in cmds["reply"]("thread", source=src_s_ch)
+        assert s_adapter._effective_reply_in_thread("C0REG1") is True
         assert "free-response" in cmds["mention"]("off", source=src_s_ch).lower()
         assert s_adapter._slack_is_free_channel("C0REG1") is True
 
         async def _check_slack_gate():
+            # Channel-level reply off ignores even @-mentions except control commands
+            assert "turned off" in cmds["reply"]("off", source=src_s_ch).lower()
+            assert await s_adapter._channel_gate_allows(
+                channel_id="C0REG1", routing_text="<@U_BOT> hi", bot_uid="U_BOT", is_mentioned=True,
+                is_thread_reply=False, event_thread_ts=None, user_id="U12345678",
+                team_id="T1", is_dm=False, force_process=False,
+            ) is False
+            assert await s_adapter._channel_gate_allows(
+                channel_id="C0REG1", routing_text="<@U_BOT> !reply on", bot_uid="U_BOT", is_mentioned=True,
+                is_thread_reply=False, event_thread_ts=None, user_id="U12345678",
+                team_id="T1", is_dm=False, force_process=False,
+            ) is True
+            assert "cleared" in cmds["reply"]("on", source=src_s_ch).lower()
+
+            # Thread mention on + thread reply off + unmute escape hatch
             assert await s_adapter._channel_gate_allows(
                 channel_id="C0REG1", routing_text="hi", bot_uid="U_BOT", is_mentioned=False,
                 is_thread_reply=True, event_thread_ts="1800.99", user_id="U12345678",
@@ -98,20 +114,20 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
             ) is True
             assert ov.is_real_thread("C0REG1", "1800.99") is True
             src_s_th = SimpleNamespace(platform=Platform.SLACK, chat_id="C0REG1", thread_id="1800.99")
-            assert "quiet" in cmds["quiet"]("", source=src_s_th).lower()
+            assert "requires `@`-mention" in cmds["mention"]("on", source=src_s_th).lower()
             assert await s_adapter._channel_gate_allows(
                 channel_id="C0REG1", routing_text="hi", bot_uid="U_BOT", is_mentioned=False,
                 is_thread_reply=True, event_thread_ts="1800.99", user_id="U12345678",
                 team_id="T1", is_dm=False, force_process=False,
             ) is False
-            cmds["quiet"]("mute", source=src_s_th)
+            assert "turned off" in cmds["reply"]("off", source=src_s_th).lower()
             assert await s_adapter._channel_gate_allows(
                 channel_id="C0REG1", routing_text="<@U_BOT> hi", bot_uid="U_BOT", is_mentioned=True,
                 is_thread_reply=True, event_thread_ts="1800.99", user_id="U12345678",
                 team_id="T1", is_dm=False, force_process=False,
             ) is False
             assert await s_adapter._channel_gate_allows(
-                channel_id="C0REG1", routing_text="<@U_BOT> !quiet off", bot_uid="U_BOT", is_mentioned=True,
+                channel_id="C0REG1", routing_text="<@U_BOT> !reply on", bot_uid="U_BOT", is_mentioned=True,
                 is_thread_reply=True, event_thread_ts="1800.99", user_id="U12345678",
                 team_id="T1", is_dm=False, force_process=False,
             ) is True
@@ -120,7 +136,7 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         assert s_adapter._approval_mention_prefix("C0REG1") == "<@U12345678> "
         assert s_adapter._approval_mention_prefix("D0DM1") == ""
 
-        # 3. Discord subclass behavior (using class wrapped by plugin_dir)
+        # 2. Discord /reply & /mention controls (channel + thread + channel-level off)
         d_adapter = discord_cls(PlatformConfig(enabled=True, extra={"approval_mentions": True}))
         d_adapter._allowed_user_ids = {"987654321098765432"}
         d_adapter._threads = {"999111222333": True}
@@ -128,40 +144,52 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         src_d_ch = SimpleNamespace(platform=Platform.DISCORD, chat_id="111222333444555666", chat_type="group", thread_id=None, parent_chat_id=None)
         src_d_th = SimpleNamespace(platform=Platform.DISCORD, chat_id="999111222333", chat_type="thread", thread_id="999111222333", parent_chat_id="111222333444555666")
 
-        cmds["flat"]("", source=src_d_ch)
         mock_d_msg = SimpleNamespace(channel=SimpleNamespace(id=111222333444555666, name="general"))
+        cmds["reply"]("channel", source=src_d_ch)
         tok_d = mod.adapters._discord_msg.set(mock_d_msg)
         try:
             assert "111222333444555666" in d_adapter._get_no_thread_channels()
-            cmds["thread"]("", source=src_d_ch)
+            cmds["reply"]("thread", source=src_d_ch)
             assert "111222333444555666" not in d_adapter._get_no_thread_channels()
             assert d_adapter._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true") is True
             cmds["mention"]("off", source=src_d_ch)
             assert "111222333444555666" in d_adapter._discord_free_response_channels()
             cmds["mention"]("on", source=src_d_ch)
             assert d_adapter._discord_require_mention() is True
+            cmds["reply"]("off", source=src_d_ch)
+            assert d_adapter._discord_message_admission(mock_d_msg) == (False, False)
+            cmds["reply"]("on", source=src_d_ch)
         finally:
             mod.adapters._discord_msg.reset(tok_d)
 
         class _MockTh(Thread):
-            def __init__(self, tid):
+            def __init__(self, tid, parent_id=111222333444555666):
                 self.id = tid
+                self.parent_id = parent_id
 
         th_msg = SimpleNamespace(channel=_MockTh("999111222333"))
         assert d_adapter._in_bot_thread(th_msg) is True
-        cmds["quiet"]("", source=src_d_th)
+        cmds["mention"]("on", source=src_d_th)
         assert d_adapter._in_bot_thread(th_msg) is False
-        cmds["quiet"]("off", source=src_d_th)
+        cmds["mention"]("reset", source=src_d_th)
+        assert d_adapter._in_bot_thread(th_msg) is True
+        cmds["reply"]("off", source=src_d_th)
+        assert d_adapter._in_bot_thread(th_msg) is False
+        assert d_adapter._discord_message_admission(th_msg) == (False, False)
+        cmds["reply"]("on", source=src_d_th)
         assert d_adapter._in_bot_thread(th_msg) is True
 
-        # 4. Legacy slack_channel_overrides.json fallback read
+        # 3. Legacy JSON migration
         ov.overrides_path().unlink(missing_ok=True)
         ov._CACHED_KEY = ov._CACHED_DATA = None
-        ov._legacy_path().write_text('{"code_channels":["C0LEG11"],"discord_threads":{"777":{"mention":"mute"}}}')
+        ov._legacy_path().write_text(
+            '{"code_channels":["C0LEG11"],"channels":{"C0M1":{"mention":"free","reply_mode":"flat"}},"discord_threads":{"777":{"mention":"mute"}}}'
+        )
         assert ov.is_code_channel_override("C0LEG11") is True
-        assert ov.get_thread("discord", "777") == "mute"
+        assert ov.get_channel("slack", "C0M1") == {"mention": "off", "reply_mode": "channel"}
+        assert ov.get_thread("discord", "777") == {"reply_mode": "off"}
 
-        # 5. Missing optional discord.py fallback (e.g., @guv)
+        # 4. Missing optional discord.py fallback (@guv)
         class DummyBase:
             pass
 
@@ -176,7 +204,7 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
             else:
                 sys.modules.pop("discord", None)
 
-        # 6. Idempotence of install_platform_adapters
+        # 5. Idempotence
         mod.adapters.install_platform_adapters(Ctx())
         assert getattr(platform_registry.get("slack").adapter_factory, "_hermes_channel_controls", False) is True
 

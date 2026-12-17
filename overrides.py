@@ -12,15 +12,13 @@ from typing import Any, Optional
 
 from hermes_constants import get_hermes_home
 
-CONTROL_COMMANDS: frozenset[str] = frozenset(
-    {"mention", "reply", "flat", "thread", "quiet", "shush", "codechannel"}
-)
+CONTROL_COMMANDS: frozenset[str] = frozenset({"reply", "mention"})
 SLACK_CHANNEL_RE = re.compile(r"^[CG][A-Z0-9]{4,32}$")
 SLACK_USER_RE = re.compile(r"^[UW][A-Z0-9]{4,32}$")
 _MENTION_PREFIX_RE = re.compile(r"^(?:\s*<@[^>\s]+(?:\|[^>]*)?>\s*)+")
-_MENTION_MODES = frozenset({"free", "mention"})
-_REPLY_MODES = frozenset({"flat", "thread"})
-_THREAD_MODES = frozenset({"mention", "free", "mute"})
+_MENTION_MAP = {"on": "on", "off": "off", "mention": "on", "free": "off"}
+_CH_REPLY_MAP = {"channel": "channel", "thread": "thread", "off": "off", "flat": "channel"}
+_TH_REPLY_MAP = {"off": "off"}
 _REAL_THREADS_MAX = 4096
 
 _LOCK = threading.Lock()
@@ -41,15 +39,24 @@ def _empty() -> dict[str, Any]:
     return {"slack": {"channels": {}, "threads": {}, "code_channels": []}, "discord": {"channels": {}, "threads": {}}}
 
 
-def _clean_map(raw: Any, fields: tuple[tuple[str, frozenset[str]], ...]) -> dict[str, dict[str, str]]:
+def _clean_entries(raw: Any, *, is_thread: bool) -> dict[str, dict[str, str]]:
     if not isinstance(raw, dict):
         return {}
+    rmap = _TH_REPLY_MAP if is_thread else _CH_REPLY_MAP
     out: dict[str, dict[str, str]] = {}
     for k, entry in raw.items():
-        if isinstance(k, str) and k and isinstance(entry, dict):
-            item = {f: entry[f] for f, valid in fields if isinstance(entry.get(f), str) and entry[f] in valid}
-            if item:
-                out[k] = item
+        if not isinstance(k, str) or not k or not isinstance(entry, dict):
+            continue
+        item: dict[str, str] = {}
+        m = entry.get("mention")
+        if is_thread and m == "mute":
+            item["reply_mode"] = "off"
+        elif isinstance(m, str) and m in _MENTION_MAP:
+            item["mention"] = _MENTION_MAP[m]
+        if isinstance(rm := entry.get("reply_mode"), str) and rm in rmap:
+            item["reply_mode"] = rmap[rm]
+        if item:
+            out[k] = item
     return out
 
 
@@ -61,12 +68,10 @@ def _normalize(raw: Any) -> dict[str, Any]:
     d_raw = raw.get("discord") if isinstance(raw.get("discord"), dict) else {
         "channels": raw.get("discord_channels"), "threads": raw.get("discord_threads"),
     }
-    ch_fields = (("mention", _MENTION_MODES), ("reply_mode", _REPLY_MODES))
-    th_fields = (("mention", _THREAD_MODES),)
-    out["slack"]["channels"] = _clean_map(s_raw.get("channels"), ch_fields)
-    out["slack"]["threads"] = _clean_map(s_raw.get("threads"), th_fields)
-    out["discord"]["channels"] = _clean_map(d_raw.get("channels"), ch_fields)
-    out["discord"]["threads"] = _clean_map(d_raw.get("threads"), th_fields)
+    out["slack"]["channels"] = _clean_entries(s_raw.get("channels"), is_thread=False)
+    out["slack"]["threads"] = _clean_entries(s_raw.get("threads"), is_thread=True)
+    out["discord"]["channels"] = _clean_entries(d_raw.get("channels"), is_thread=False)
+    out["discord"]["threads"] = _clean_entries(d_raw.get("threads"), is_thread=True)
     if isinstance(ccs := s_raw.get("code_channels"), list):
         out["slack"]["code_channels"] = sorted({
             c.strip() for c in ccs if isinstance(c, str) and SLACK_CHANNEL_RE.fullmatch(c.strip())
@@ -137,6 +142,25 @@ def _mutate(fn) -> dict[str, Any]:
         return _normalize(normalized)
 
 
+def _set_entry(platform: str, section: str, key: str, *, mention: Any = ..., reply_mode: Any = ...) -> dict[str, Any]:
+    skey = str(key)
+    rmap = _TH_REPLY_MAP if section == "threads" else _CH_REPLY_MAP
+
+    def _apply(d: dict[str, Any]) -> None:
+        entry = dict(d[platform][section].get(skey, {}))
+        for fname, val, vmap in (("mention", mention, _MENTION_MAP), ("reply_mode", reply_mode, rmap)):
+            if val is None:
+                entry.pop(fname, None)
+            elif val is not ... and str(val) in vmap:
+                entry[fname] = vmap[str(val)]
+        if entry:
+            d[platform][section][skey] = entry
+        else:
+            d[platform][section].pop(skey, None)
+
+    return _mutate(_apply)
+
+
 def get_channel(platform: str, channel_id: str) -> dict[str, str]:
     if not channel_id or platform not in ("slack", "discord"):
         return {}
@@ -144,47 +168,30 @@ def get_channel(platform: str, channel_id: str) -> dict[str, str]:
 
 
 def set_channel(platform: str, channel_id: str, *, mention: Any = ..., reply_mode: Any = ...) -> dict[str, Any]:
-    cid = str(channel_id)
-    def _apply(d: dict[str, Any]) -> None:
-        entry = dict(d[platform]["channels"].get(cid, {}))
-        for k, val, valid in (("mention", mention, _MENTION_MODES), ("reply_mode", reply_mode, _REPLY_MODES)):
-            if val is None:
-                entry.pop(k, None)
-            elif val is not ... and val in valid:
-                entry[k] = val
-        if entry:
-            d[platform]["channels"][cid] = entry
-        else:
-            d[platform]["channels"].pop(cid, None)
-    return _mutate(_apply)
+    return _set_entry(platform, "channels", channel_id, mention=mention, reply_mode=reply_mode)
 
 
-def get_thread(platform: str, key: Optional[str]) -> Optional[str]:
+def get_thread(platform: str, key: Optional[str]) -> dict[str, str]:
     if not key or platform not in ("slack", "discord"):
-        return None
-    entry = _load_cached()[platform]["threads"].get(str(key))
-    return entry.get("mention") if isinstance(entry, dict) else None
+        return {}
+    return dict(_load_cached()[platform]["threads"].get(str(key), {}))
 
 
-def set_thread(platform: str, key: str, mode: Optional[str]) -> dict[str, Any]:
-    tkey = str(key)
-    def _apply(d: dict[str, Any]) -> None:
-        if mode is None:
-            d[platform]["threads"].pop(tkey, None)
-        elif mode in _THREAD_MODES:
-            d[platform]["threads"][tkey] = {"mention": mode}
-    return _mutate(_apply)
+def set_thread(platform: str, key: str, *, mention: Any = ..., reply_mode: Any = ...) -> dict[str, Any]:
+    return _set_entry(platform, "threads", key, mention=mention, reply_mode=reply_mode)
 
 
 def set_code_channel(channel_id: str, enabled: bool) -> dict[str, Any]:
     cid = channel_id.strip()
     if not SLACK_CHANNEL_RE.fullmatch(cid):
         raise ValueError(f"Invalid Slack channel ID: {channel_id!r}")
+
     def _apply(d: dict[str, Any]) -> None:
         items = [c for c in d["slack"]["code_channels"] if c != cid]
         if enabled:
             items.append(cid)
         d["slack"]["code_channels"] = items
+
     return _mutate(_apply)
 
 
