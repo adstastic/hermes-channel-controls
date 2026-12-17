@@ -12,8 +12,9 @@ from types import SimpleNamespace
 
 def _find_or_load_plugin(plugin_dir: Path, adapter_cls: type):
     pkg = adapter_cls.__module__.rpartition(".")[0]
-    if pkg and pkg in sys.modules:
-        return sys.modules[pkg]
+    if pkg and pkg in sys.modules and getattr(sys.modules[pkg], "__file__", None):
+        if Path(sys.modules[pkg].__file__).resolve().parent == plugin_dir.resolve():
+            return sys.modules[pkg]
     spec = importlib.util.spec_from_file_location("hermes_channel_controls", plugin_dir / "__init__.py", submodule_search_locations=[str(plugin_dir)])
     mod = importlib.util.module_from_spec(spec)
     sys.modules["hermes_channel_controls"] = mod
@@ -38,6 +39,10 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
 
     mod = _find_or_load_plugin(Path(plugin_dir), slack_entry.adapter_factory)
     ov = mod.overrides
+    slack_base = slack_entry.adapter_factory.__bases__[0] if getattr(slack_entry.adapter_factory, "_hermes_channel_controls", False) else slack_entry.adapter_factory
+    discord_base = discord_entry.adapter_factory.__bases__[0] if getattr(discord_entry.adapter_factory, "_hermes_channel_controls", False) else discord_entry.adapter_factory
+    slack_cls = mod.adapters.wrap_slack_adapter(slack_base)
+    discord_cls = mod.adapters.wrap_discord_adapter(discord_base)
 
     tmp = Path(tempfile.mkdtemp(prefix="hcc_test_"))
     orig_ov, orig_leg = ov.overrides_path, ov._legacy_path
@@ -58,8 +63,8 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         mod.register(Ctx())
         assert set(cmds) == {"mention", "reply", "flat", "thread", "quiet", "shush", "codechannel"}
 
-        # 2. Slack subclass behavior (using live registry-wrapped class)
-        s_adapter = slack_entry.adapter_factory(PlatformConfig(enabled=True, extra={
+        # 2. Slack subclass behavior (using class wrapped by plugin_dir)
+        s_adapter = slack_cls(PlatformConfig(enabled=True, extra={
             "reply_in_thread": True, "require_mention": True, "approval_mention_users": "U12345678",
         }))
         s_adapter._bot_user_id = "U_BOT"
@@ -70,7 +75,6 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         assert s_adapter._slack_is_free_channel("C0TESTCC1") is True
 
         # Strip synthetic top-level thread_ts in flat channels, keep real thread_ts
-        ov._slack_chat_id_ctx = mod.adapters._slack_chat_id
         tok = mod.adapters._slack_chat_id.set("C0TESTCC1")
         try:
             assert s_adapter._resolve_thread_ts("1700.1", {"thread_id": "1700.1"}) is None
@@ -116,8 +120,8 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         assert s_adapter._approval_mention_prefix("C0REG1") == "<@U12345678> "
         assert s_adapter._approval_mention_prefix("D0DM1") == ""
 
-        # 3. Discord subclass behavior (using live registry-wrapped class!)
-        d_adapter = discord_entry.adapter_factory(PlatformConfig(enabled=True, extra={"approval_mentions": True}))
+        # 3. Discord subclass behavior (using class wrapped by plugin_dir)
+        d_adapter = discord_cls(PlatformConfig(enabled=True, extra={"approval_mentions": True}))
         d_adapter._allowed_user_ids = {"987654321098765432"}
         d_adapter._threads = {"999111222333": True}
 
@@ -157,7 +161,22 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         assert ov.is_code_channel_override("C0LEG11") is True
         assert ov.get_thread("discord", "777") == "mute"
 
-        # 5. Idempotence of install_platform_adapters
+        # 5. Missing optional discord.py fallback (e.g., @guv)
+        class DummyBase:
+            pass
+
+        had_discord = "discord" in sys.modules
+        orig_discord = sys.modules.get("discord")
+        sys.modules["discord"] = None  # type: ignore[assignment]
+        try:
+            assert mod.adapters.wrap_discord_adapter(DummyBase) is DummyBase
+        finally:
+            if had_discord:
+                sys.modules["discord"] = orig_discord  # type: ignore[assignment]
+            else:
+                sys.modules.pop("discord", None)
+
+        # 6. Idempotence of install_platform_adapters
         mod.adapters.install_platform_adapters(Ctx())
         assert getattr(platform_registry.get("slack").adapter_factory, "_hermes_channel_controls", False) is True
 

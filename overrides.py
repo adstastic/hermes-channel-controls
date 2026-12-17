@@ -38,38 +38,18 @@ def _legacy_path() -> Path:
 
 
 def _empty() -> dict[str, Any]:
-    return {
-        "slack": {"channels": {}, "threads": {}, "code_channels": []},
-        "discord": {"channels": {}, "threads": {}},
-    }
+    return {"slack": {"channels": {}, "threads": {}, "code_channels": []}, "discord": {"channels": {}, "threads": {}}}
 
 
-def _clean_channels(raw: Any) -> dict[str, dict[str, str]]:
-    out: dict[str, dict[str, str]] = {}
+def _clean_map(raw: Any, fields: tuple[tuple[str, frozenset[str]], ...]) -> dict[str, dict[str, str]]:
     if not isinstance(raw, dict):
-        return out
-    for cid, entry in raw.items():
-        if not isinstance(cid, str) or not cid or not isinstance(entry, dict):
-            continue
-        item = {}
-        if isinstance(entry.get("mention"), str) and entry["mention"] in _MENTION_MODES:
-            item["mention"] = entry["mention"]
-        if isinstance(entry.get("reply_mode"), str) and entry["reply_mode"] in _REPLY_MODES:
-            item["reply_mode"] = entry["reply_mode"]
-        if item:
-            out[cid] = item
-    return out
-
-
-def _clean_threads(raw: Any) -> dict[str, dict[str, str]]:
+        return {}
     out: dict[str, dict[str, str]] = {}
-    if not isinstance(raw, dict):
-        return out
-    for key, entry in raw.items():
-        if isinstance(key, str) and key and isinstance(entry, dict):
-            m = entry.get("mention")
-            if isinstance(m, str) and m in _THREAD_MODES:
-                out[key] = {"mention": m}
+    for k, entry in raw.items():
+        if isinstance(k, str) and k and isinstance(entry, dict):
+            item = {f: entry[f] for f, valid in fields if isinstance(entry.get(f), str) and entry[f] in valid}
+            if item:
+                out[k] = item
     return out
 
 
@@ -79,33 +59,19 @@ def _normalize(raw: Any) -> dict[str, Any]:
         return out
     s_raw = raw.get("slack") if isinstance(raw.get("slack"), dict) else raw
     d_raw = raw.get("discord") if isinstance(raw.get("discord"), dict) else {
-        "channels": raw.get("discord_channels"),
-        "threads": raw.get("discord_threads"),
+        "channels": raw.get("discord_channels"), "threads": raw.get("discord_threads"),
     }
-    out["slack"]["channels"] = _clean_channels(s_raw.get("channels"))
-    out["slack"]["threads"] = _clean_threads(s_raw.get("threads"))
-    out["discord"]["channels"] = _clean_channels(d_raw.get("channels"))
-    out["discord"]["threads"] = _clean_threads(d_raw.get("threads"))
-    ccs = s_raw.get("code_channels")
-    if isinstance(ccs, list):
+    ch_fields = (("mention", _MENTION_MODES), ("reply_mode", _REPLY_MODES))
+    th_fields = (("mention", _THREAD_MODES),)
+    out["slack"]["channels"] = _clean_map(s_raw.get("channels"), ch_fields)
+    out["slack"]["threads"] = _clean_map(s_raw.get("threads"), th_fields)
+    out["discord"]["channels"] = _clean_map(d_raw.get("channels"), ch_fields)
+    out["discord"]["threads"] = _clean_map(d_raw.get("threads"), th_fields)
+    if isinstance(ccs := s_raw.get("code_channels"), list):
         out["slack"]["code_channels"] = sorted({
             c.strip() for c in ccs if isinstance(c, str) and SLACK_CHANNEL_RE.fullmatch(c.strip())
         })
     return out
-
-
-def _clone(d: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "slack": {
-            "channels": {k: dict(v) for k, v in d["slack"]["channels"].items()},
-            "threads": {k: dict(v) for k, v in d["slack"]["threads"].items()},
-            "code_channels": list(d["slack"]["code_channels"]),
-        },
-        "discord": {
-            "channels": {k: dict(v) for k, v in d["discord"]["channels"].items()},
-            "threads": {k: dict(v) for k, v in d["discord"]["threads"].items()},
-        },
-    }
 
 
 def _read_path_stat() -> tuple[Path, Optional[tuple[str, int, int]]]:
@@ -118,7 +84,7 @@ def _read_path_stat() -> tuple[Path, Optional[tuple[str, int, int]]]:
     return overrides_path(), None
 
 
-def load_overrides() -> dict[str, Any]:
+def _load_cached() -> dict[str, Any]:
     global _CACHED_KEY, _CACHED_DATA
     path, key = _read_path_stat()
     if key is None:
@@ -127,14 +93,18 @@ def load_overrides() -> dict[str, Any]:
         return _empty()
     with _LOCK:
         if _CACHED_KEY == key and _CACHED_DATA is not None:
-            return _clone(_CACHED_DATA)
+            return _CACHED_DATA
     try:
         normalized = _normalize(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return _empty()
     with _LOCK:
         _CACHED_KEY, _CACHED_DATA = key, normalized
-        return _clone(normalized)
+        return normalized
+
+
+def load_overrides() -> dict[str, Any]:
+    return _normalize(_load_cached())
 
 
 def _mutate(fn) -> dict[str, Any]:
@@ -157,62 +127,52 @@ def _mutate(fn) -> dict[str, Any]:
             os.replace(tmp, dest)
         finally:
             if os.path.exists(tmp):
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
+                os.unlink(tmp)
         try:
             st = dest.stat()
             _CACHED_KEY = (str(dest), st.st_mtime_ns, st.st_size)
         except OSError:
             _CACHED_KEY = None
         _CACHED_DATA = normalized
-        return _clone(normalized)
+        return _normalize(normalized)
 
 
 def get_channel(platform: str, channel_id: str) -> dict[str, str]:
     if not channel_id or platform not in ("slack", "discord"):
         return {}
-    return dict(load_overrides()[platform]["channels"].get(str(channel_id), {}))
+    return dict(_load_cached()[platform]["channels"].get(str(channel_id), {}))
 
 
-def set_channel(
-    platform: str, channel_id: str, *, mention: Any = ..., reply_mode: Any = ...
-) -> dict[str, Any]:
+def set_channel(platform: str, channel_id: str, *, mention: Any = ..., reply_mode: Any = ...) -> dict[str, Any]:
     cid = str(channel_id)
-
     def _apply(d: dict[str, Any]) -> None:
         entry = dict(d[platform]["channels"].get(cid, {}))
         for k, val, valid in (("mention", mention, _MENTION_MODES), ("reply_mode", reply_mode, _REPLY_MODES)):
-            if val is not ...:
-                if val is None:
-                    entry.pop(k, None)
-                elif val in valid:
-                    entry[k] = val
+            if val is None:
+                entry.pop(k, None)
+            elif val is not ... and val in valid:
+                entry[k] = val
         if entry:
             d[platform]["channels"][cid] = entry
         else:
             d[platform]["channels"].pop(cid, None)
-
     return _mutate(_apply)
 
 
 def get_thread(platform: str, key: Optional[str]) -> Optional[str]:
     if not key or platform not in ("slack", "discord"):
         return None
-    entry = load_overrides()[platform]["threads"].get(str(key))
+    entry = _load_cached()[platform]["threads"].get(str(key))
     return entry.get("mention") if isinstance(entry, dict) else None
 
 
 def set_thread(platform: str, key: str, mode: Optional[str]) -> dict[str, Any]:
     tkey = str(key)
-
     def _apply(d: dict[str, Any]) -> None:
         if mode is None:
             d[platform]["threads"].pop(tkey, None)
         elif mode in _THREAD_MODES:
             d[platform]["threads"][tkey] = {"mention": mode}
-
     return _mutate(_apply)
 
 
@@ -220,30 +180,27 @@ def set_code_channel(channel_id: str, enabled: bool) -> dict[str, Any]:
     cid = channel_id.strip()
     if not SLACK_CHANNEL_RE.fullmatch(cid):
         raise ValueError(f"Invalid Slack channel ID: {channel_id!r}")
-
     def _apply(d: dict[str, Any]) -> None:
         items = [c for c in d["slack"]["code_channels"] if c != cid]
         if enabled:
             items.append(cid)
         d["slack"]["code_channels"] = items
-
     return _mutate(_apply)
 
 
 def is_code_channel_override(channel_id: str) -> bool:
-    return bool(channel_id) and channel_id in load_overrides()["slack"]["code_channels"]
+    return bool(channel_id) and channel_id in _load_cached()["slack"]["code_channels"]
 
 
 def list_code_channels() -> list[str]:
-    return list(load_overrides()["slack"]["code_channels"])
+    return list(_load_cached()["slack"]["code_channels"])
 
 
 def record_real_thread(channel_id: str, thread_ts: Optional[str]) -> None:
     if not channel_id or not thread_ts:
         return
-    key = (str(channel_id), str(thread_ts))
     with _LOCK:
-        _REAL_THREADS[key] = None
+        _REAL_THREADS[(str(channel_id), str(thread_ts))] = None
         while len(_REAL_THREADS) > _REAL_THREADS_MAX:
             _REAL_THREADS.pop(next(iter(_REAL_THREADS)))
 
