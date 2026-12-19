@@ -11,8 +11,6 @@ import re
 from contextvars import ContextVar
 from typing import Any, Optional
 
-from hermes_constants import get_hermes_home
-
 from . import overrides as ov
 
 logger = logging.getLogger(__name__)
@@ -67,7 +65,7 @@ def wrap_slack_adapter(base_cls: type) -> type:
             return bool(chat_id and ov.SLACK_CHANNEL_RE.fullmatch(chat_id)) and (
                 chat_id in self._extra_or_env_channel_set("code_channels", "SLACK_CODE_CHANNELS")
                 or ov.is_code_channel_override(chat_id)
-                or (get_hermes_home() / "slack-code-channels" / chat_id).is_file()
+                or (ov.shared_home() / "slack-code-channels" / chat_id).is_file()
             )
 
         def _effective_reply_in_thread(self, chat_id: str = "") -> bool:
@@ -388,16 +386,15 @@ def install_platform_adapters(ctx: Any) -> None:
 
     for name, wrapper in (("slack", wrap_slack_adapter), ("discord", wrap_discord_adapter)):
         entry, prev_loader = platform_registry.snapshot_registration(name, scope=scope)
-        target_scope = scope
         if entry is None and prev_loader is None:
             entry, prev_loader = platform_registry.snapshot_registration(name, scope=None)
-            target_scope = None
         if entry is not None:
             _register_wrapped(entry, wrapper)
         elif prev_loader is not None and not getattr(prev_loader, "_hermes_channel_controls", False):
             def _wrapped_loader(plat_name=name, orig_loader=prev_loader, wrap_fn=wrapper):
-                orig_loader()
+                if platform_registry.loaded_entry_any_scope(plat_name) is None:
+                    orig_loader()
                 _register_wrapped(platform_registry.loaded_entry_any_scope(plat_name), wrap_fn)
 
             _wrapped_loader._hermes_channel_controls = True  # type: ignore[attr-defined]
-            platform_registry.register_deferred(name, _wrapped_loader, scope=target_scope)
+            platform_registry.register_deferred(name, _wrapped_loader, scope=scope)

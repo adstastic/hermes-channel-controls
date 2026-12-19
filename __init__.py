@@ -23,8 +23,17 @@ def _plat_cfg(platform: str) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         cfg = load_config() or {}
     except Exception:
-        return {}, {}
+        cfg = {}
     p_cfg = (cfg.get("platforms") or {}).get(platform) or {}
+    if not p_cfg and get_hermes_home() != ov.shared_home():
+        try:
+            import yaml
+            root_cfg = yaml.safe_load((ov.shared_home() / "config.yaml").read_text(encoding="utf-8")) or {}
+            p_cfg = (root_cfg.get("platforms") or {}).get(platform) or {}
+            if not cfg.get("discord") and platform == "discord":
+                cfg = root_cfg
+        except Exception:
+            pass
     extra = p_cfg.get("extra") or {}
     return extra, {**((cfg.get("discord") or {}) if platform == "discord" else {}), **p_cfg, **extra}
 
@@ -42,7 +51,7 @@ def _is_code_channel(chat_id: str, extra: Optional[dict[str, Any]] = None) -> bo
     return (
         chat_id in cfg_ccs
         or ov.is_code_channel_override(chat_id)
-        or (get_hermes_home() / "slack-code-channels" / chat_id).is_file()
+        or (ov.shared_home() / "slack-code-channels" / chat_id).is_file()
     )
 
 

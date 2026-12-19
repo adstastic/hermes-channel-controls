@@ -27,12 +27,21 @@ _CACHED_DATA: Optional[dict[str, Any]] = None
 _REAL_THREADS: dict[tuple[str, str], None] = {}
 
 
+def shared_home() -> Path:
+    home = get_hermes_home()
+    try:
+        from hermes_constants import get_default_hermes_root
+        return get_default_hermes_root(home=home)
+    except Exception:
+        return home
+
+
 def overrides_path() -> Path:
-    return get_hermes_home() / "channel_overrides.json"
+    return shared_home() / "channel_overrides.json"
 
 
 def _legacy_path() -> Path:
-    return get_hermes_home() / "slack_channel_overrides.json"
+    return shared_home() / "slack_channel_overrides.json"
 
 
 def _empty() -> dict[str, Any]:

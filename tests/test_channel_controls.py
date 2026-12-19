@@ -232,6 +232,24 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         mod.adapters.install_platform_adapters(Ctx())
         assert getattr(platform_registry.get("slack").adapter_factory, "_hermes_channel_controls", False) is True
 
+        # 6. shared_home resolves multiplexed profile back to root when config.yaml present
+        root_dir = tmp / "hermes_root"
+        prof_dir = root_dir / "profiles" / "writer"
+        root_dir.mkdir(parents=True)
+        prof_dir.mkdir(parents=True)
+        (root_dir / "config.yaml").write_text("model: test\n", encoding="utf-8")
+        (prof_dir / "config.yaml").write_text("model: writer\n", encoding="utf-8")
+        orig_get_home = ov.get_hermes_home
+        try:
+            ov.get_hermes_home = lambda: prof_dir
+            assert ov.shared_home().resolve() == root_dir.resolve()
+            iso_dir = tmp / "isolated_home"
+            iso_dir.mkdir()
+            ov.get_hermes_home = lambda: iso_dir
+            assert ov.shared_home().resolve() == iso_dir.resolve()
+        finally:
+            ov.get_hermes_home = orig_get_home
+
         print("PLUGIN_TESTS_ALL_PASSED")
     finally:
         ov.overrides_path, ov._legacy_path = orig_ov, orig_leg
