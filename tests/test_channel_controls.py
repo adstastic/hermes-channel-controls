@@ -242,11 +242,11 @@ def run_all(hermes_root: str, plugin_dir: str) -> None:
         orig_get_home = ov.get_hermes_home
         try:
             ov.get_hermes_home = lambda: prof_dir
-            assert ov.shared_home().resolve() == root_dir.resolve()
+            assert ov.shared_home().resolve() == root_dir.resolve(), f"got={ov.shared_home()} home={ov.get_hermes_home()} exp={root_dir}"
             iso_dir = tmp / "isolated_home"
             iso_dir.mkdir()
             ov.get_hermes_home = lambda: iso_dir
-            assert ov.shared_home().resolve() == iso_dir.resolve()
+            assert ov.shared_home().resolve() == iso_dir.resolve(), f"got={ov.shared_home()} exp={iso_dir}"
         finally:
             ov.get_hermes_home = orig_get_home
 

@@ -30,10 +30,10 @@ _REAL_THREADS: dict[tuple[str, str], None] = {}
 def shared_home() -> Path:
     home = get_hermes_home()
     try:
-        from hermes_constants import get_default_hermes_root
-        return get_default_hermes_root(home=home)
+        from hermes_constants import profile_layout_root
+        return profile_layout_root(home)
     except Exception:
-        return home
+        return home.parent.parent if home.parent.name == "profiles" else home
 
 
 def overrides_path() -> Path:
